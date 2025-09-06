@@ -1,9 +1,16 @@
+use anyhow::anyhow;
 use once_cell::sync::Lazy;
 use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_signer::Signer;
-use std::{env, time::Duration};
+use std::{env, net::SocketAddr, time::Duration};
+use super_quinn::{
+    config::SuperQuinnConfig,
+    message::{Message, MessageSender, RawMessage, RawMsgsWithAddr},
+};
 use tokio::{sync::watch, time::sleep};
+
+use crate::SendSignal;
 
 pub static SWITCH_CHANNEL: Lazy<watch::Sender<bool>> = Lazy::new(|| {
     let (tx, _) = watch::channel(false);
@@ -22,7 +29,10 @@ pub fn should_switch() -> bool {
     *SWITCH_CHANNEL.borrow()
 }
 
-pub async fn check_rpc() -> Result<(), anyhow::Error> {
+pub async fn check_rpc(
+    msg_sender: MessageSender,
+    primary_node_address: SocketAddr,
+) -> Result<(), anyhow::Error> {
     let node_url =
         std::env::var("BACKUP_NODE_RPC").unwrap_or_else(|_| "http://localhost:8899".to_string());
     let rpc_url =
@@ -62,9 +72,19 @@ pub async fn check_rpc() -> Result<(), anyhow::Error> {
             .expect("Error: unable to read max catchup slot")
             .parse::<u64>()
             .expect("Error: unable to parse max catchup slot");
+
         if slot_distance > max_catchup_slot {
-            request_switch();
-            break;
+            let packed_signal = SendSignal {}.pack();
+            if let Ok(signal) = packed_signal {
+                msg_sender
+                    .send_msgs(vec![RawMsgsWithAddr(
+                        vec![RawMessage::new(0, signal)],
+                        primary_node_address,
+                    )])
+                    .await
+                    .map_err(|e| anyhow!("msg send errr {:?}", e.to_string()))?;
+                break;
+            }
         }
     }
     Ok(())
